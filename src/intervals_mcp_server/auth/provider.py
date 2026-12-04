@@ -24,7 +24,9 @@ from intervals_mcp_server.auth.models import (
     GrantAuthCode,
     GrantRefreshToken,
 )
-from intervals_mcp_server.auth.store import AuthStore, PendingAuthorization
+from intervals_mcp_server.auth.service.auth_service import AuthService
+from intervals_mcp_server.auth.service.housekeeping import Housekeeper
+from intervals_mcp_server.auth.service.records import PendingAuthorization
 
 AUTH_CODE_TTL_SECONDS = 5 * 60
 ACCESS_TOKEN_TTL_SECONDS = 60 * 60
@@ -41,8 +43,9 @@ def _new_secret() -> str:
 class HostedOAuthProvider:
     """Authorization server that authenticates users with their Intervals.icu API key."""
 
-    def __init__(self, store: AuthStore, public_base_url: str) -> None:
+    def __init__(self, store: AuthService, housekeeper: Housekeeper, public_base_url: str) -> None:
         self.store = store
+        self.housekeeper = housekeeper
         self.public_base_url = public_base_url.rstrip("/")
 
     # Client registration -------------------------------------------------------
@@ -53,6 +56,7 @@ class HostedOAuthProvider:
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         """Persist a dynamically registered client."""
+        await self.housekeeper.maybe_purge()
         await self.store.save_client(client_info)
 
     # Authorization ---------------------------------------------------------------
@@ -64,6 +68,7 @@ class HostedOAuthProvider:
         if client.client_id is None:
             raise AuthorizeError(error="unauthorized_client", error_description="Unknown client")
         pending_id = _new_secret()
+        await self.housekeeper.maybe_purge()
         await self.store.create_pending(pending_id, client.client_id, params)
         return f"{self.public_base_url}{LOGIN_PATH}?req={pending_id}"
 

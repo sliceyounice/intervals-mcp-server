@@ -1,16 +1,3 @@
-"""
-SQLAlchemy table definitions for hosted-mode OAuth state.
-
-These mirror the schema created by ``auth/store.py`` (column names, types,
-nullability, defaults, the ``tokens.kind`` check and both indexes), so they can be used
-against an existing database file without a migration.
-
-Timestamps are Unix epoch seconds: ``REAL`` (float) everywhere except
-``tokens.expires_at``, which is an ``INTEGER``. Authorization codes and tokens are
-stored only as SHA-256 hex digests, and ``grants.api_key_enc`` holds the
-Fernet-encrypted Intervals.icu API key.
-"""
-
 from sqlalchemy import REAL, CheckConstraint, Index, Integer, LargeBinary, Text, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 

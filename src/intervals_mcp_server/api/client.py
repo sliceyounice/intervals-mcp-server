@@ -270,10 +270,10 @@ async def _revoke_current_grant() -> bool:
     principal = current_principal()
     if principal is None:
         return False
-    # Imported lazily: the store pulls in cryptography, which api_key mode doesn't need.
-    from intervals_mcp_server.auth.store import get_store  # pylint: disable=import-outside-toplevel
+    # Imported lazily: the container pulls in cryptography and SQLAlchemy, which api_key mode doesn't need.
+    from intervals_mcp_server.auth.container import get_container  # pylint: disable=import-outside-toplevel
 
-    await get_store().revoke_grant(principal.grant_id)
+    await get_container().auth_service.revoke_grant(principal.grant_id)
     return True
 
 

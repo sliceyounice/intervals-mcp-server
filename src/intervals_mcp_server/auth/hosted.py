@@ -14,8 +14,8 @@ from starlette.responses import JSONResponse, Response  # pylint: disable=import
 
 from intervals_mcp_server.auth.login import register_login_routes
 from intervals_mcp_server.auth.models import MCP_SCOPE
+from intervals_mcp_server.auth.container import init_container
 from intervals_mcp_server.auth.provider import HostedOAuthProvider
-from intervals_mcp_server.auth.store import get_store
 from intervals_mcp_server.config import Config, validate_hosted_config
 
 
@@ -28,7 +28,10 @@ def build_hosted_mcp(config: Config) -> FastMCP:
     there would break concurrent requests.
     """
     validate_hosted_config(config)
-    provider = HostedOAuthProvider(get_store(), config.public_base_url)
+    container = init_container(config)
+    provider = HostedOAuthProvider(
+        container.auth_service, container.housekeeper, config.public_base_url
+    )
 
     server = FastMCP(
         "intervals-icu",

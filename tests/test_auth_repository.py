@@ -2,11 +2,9 @@
 Tests for the hosted-mode repositories in auth/db, run against an in-memory database.
 """
 
-import asyncio
 import os
 import pathlib
 import sys
-from collections.abc import Awaitable, Callable
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -23,20 +21,7 @@ from intervals_mcp_server.auth.db.repository import (  # pylint: disable=wrong-i
     PendingAuthRepository,
     TokenRepository,
 )
-
-
-def run_with_db(test: Callable[[Database], Awaitable[None]]) -> None:
-    """Run ``test`` against a fresh in-memory database."""
-
-    async def _main() -> None:
-        db = Database.in_memory()
-        await db.create_tables()
-        try:
-            await test(db)
-        finally:
-            await db.dispose()
-
-    asyncio.run(_main())
+from tests.auth_helpers import run_with_db  # pylint: disable=wrong-import-position  # noqa: E402
 
 
 async def _add_grant(db: Database, grant_id: str = "g1", created_at: float = 100.0) -> None:

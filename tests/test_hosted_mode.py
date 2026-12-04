@@ -31,7 +31,7 @@ from intervals_mcp_server.auth import context as context_module  # pylint: disab
 from intervals_mcp_server.auth import login as login_module  # pylint: disable=wrong-import-position
 from intervals_mcp_server.auth.hosted import build_hosted_mcp  # pylint: disable=wrong-import-position
 from intervals_mcp_server.auth.models import GrantAccessToken  # pylint: disable=wrong-import-position
-from intervals_mcp_server.auth.store import AuthStore, set_store  # pylint: disable=wrong-import-position
+from intervals_mcp_server.auth.container import get_container, set_container  # pylint: disable=wrong-import-position
 from intervals_mcp_server.config import get_config  # pylint: disable=wrong-import-position
 from intervals_mcp_server.server import get_gear_list, get_wellness_data  # pylint: disable=wrong-import-position
 from intervals_mcp_server.tools import gear as gear_module  # pylint: disable=wrong-import-position
@@ -76,9 +76,6 @@ def hosted_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "token_encryption_key", Fernet.generate_key().decode())
     monkeypatch.setattr(config, "db_path", str(tmp_path / "auth.sqlite3"))
 
-    store = AuthStore(config.db_path, config.token_encryption_key)
-    set_store(store)
-
     fake = FakeIntervals()
     monkeypatch.setattr(
         client_module,
@@ -92,14 +89,16 @@ def hosted_fixture(tmp_path, monkeypatch):
     )
     gear_module._GEAR_RAW_CACHE.clear()  # pylint: disable=protected-access
 
-    server = build_hosted_mcp(config)
+    server = build_hosted_mcp(config)  # also creates the tables and installs the container
+    container = get_container()
     server.add_tool(get_wellness_data)
     server.add_tool(get_gear_list)
 
     with TestClient(server.streamable_http_app()) as http:
-        yield http, fake, store
+        yield http, fake, container.auth_service
 
-    set_store(None)
+    set_container(None)
+    asyncio.run(container.dispose())
 
 
 def _pkce() -> tuple[str, str]:

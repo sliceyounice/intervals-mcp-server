@@ -1,17 +1,4 @@
-"""
-Repositories for the hosted-mode database, one per table.
-
-Repositories only read and write rows. They take and return stored values as they are
-(JSON strings, SHA-256 hashes, encrypted bytes, epoch timestamps) and never hash,
-encrypt, serialize or read the clock: that belongs to the service layer, which passes
-``now`` in explicitly.
-
-Each method runs in its own transaction unless the caller has opened one with
-``Database.session()``, in which case it joins it. Use that to make several
-repository calls atomic, for example creating a grant together with its first
-authorization code.
-"""
-
+from dataclasses import dataclass
 from typing import Literal, cast
 
 from sqlalchemy import CursorResult, Delete, delete, exists, select, update
@@ -263,3 +250,25 @@ class TokenRepository(BaseRepository):
     async def delete_expired(self, now: float) -> int:
         """Delete tokens that expired before ``now``."""
         return await self._delete(delete(TokenTable).where(TokenTable.expires_at < now))
+
+
+@dataclass(frozen=True)
+class Repositories:
+    """One repository per table, all sharing the same ``Database``."""
+
+    clients: ClientRepository
+    pending_auth: PendingAuthRepository
+    grants: GrantRepository
+    auth_codes: AuthCodeRepository
+    tokens: TokenRepository
+
+    @classmethod
+    def from_database(cls, db: Database) -> "Repositories":
+        """Create every repository on top of ``db``."""
+        return cls(
+            clients=ClientRepository(db),
+            pending_auth=PendingAuthRepository(db),
+            grants=GrantRepository(db),
+            auth_codes=AuthCodeRepository(db),
+            tokens=TokenRepository(db),
+        )

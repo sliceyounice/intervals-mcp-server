@@ -32,8 +32,8 @@ from intervals_mcp_server.auth.db.tables import Base
 SQLITE_BUSY_TIMEOUT_SECONDS = 10
 
 
-def _enable_wal(dbapi_connection: Any, _connection_record: Any) -> None:
-    """Switch every new connection to write-ahead logging, like ``AuthStore`` does."""
+def enable_wal(dbapi_connection: Any, _connection_record: Any) -> None:
+    """Switch every new connection to write-ahead logging."""
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA journal_mode=WAL")
@@ -63,7 +63,7 @@ class Database:
             f"sqlite+aiosqlite:///{db_path}",
             connect_args={"timeout": SQLITE_BUSY_TIMEOUT_SECONDS},
         )
-        event.listen(engine.sync_engine, "connect", _enable_wal)
+        event.listen(engine.sync_engine, "connect", enable_wal)
         return cls(engine)
 
     @classmethod
@@ -81,7 +81,11 @@ class Database:
         return self._engine
 
     async def create_tables(self) -> None:
-        """Create any missing tables and indexes. Existing ones are left as they are."""
+        """Create any missing tables and indexes on this engine.
+
+        Meant for in-memory test databases. A database file gets its tables at startup
+        from ``auth/db/schema.create_schema()``.
+        """
         async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
 

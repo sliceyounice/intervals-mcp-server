@@ -20,7 +20,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response  # pyli
 
 from intervals_mcp_server.api.client import get_httpx_client
 from intervals_mcp_server.auth.provider import LOGIN_PATH, HostedOAuthProvider
-from intervals_mcp_server.auth.store import PendingAuthorization
+from intervals_mcp_server.auth.service.records import PendingAuthorization
 from intervals_mcp_server.config import get_config
 from intervals_mcp_server.utils.validation import validate_athlete_id
 
