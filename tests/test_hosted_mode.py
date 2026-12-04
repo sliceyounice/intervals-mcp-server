@@ -13,7 +13,10 @@ import json
 import os
 import pathlib
 import secrets
+import sqlite3
 import sys
+import time
+from contextlib import closing
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -29,9 +32,9 @@ os.environ.setdefault("ATHLETE_ID", "i1")
 from intervals_mcp_server.api import client as client_module  # pylint: disable=wrong-import-position
 from intervals_mcp_server.auth import context as context_module  # pylint: disable=wrong-import-position
 from intervals_mcp_server.auth import login as login_module  # pylint: disable=wrong-import-position
-from intervals_mcp_server.auth.hosted import build_hosted_mcp  # pylint: disable=wrong-import-position
+from intervals_mcp_server.auth.hosted import HostedFastMCP, build_hosted_mcp  # pylint: disable=wrong-import-position
 from intervals_mcp_server.auth.models import GrantAccessToken  # pylint: disable=wrong-import-position
-from intervals_mcp_server.auth.container import get_container, set_container  # pylint: disable=wrong-import-position
+from intervals_mcp_server.auth.container import set_container  # pylint: disable=wrong-import-position
 from intervals_mcp_server.config import get_config  # pylint: disable=wrong-import-position
 from intervals_mcp_server.server import get_gear_list, get_wellness_data  # pylint: disable=wrong-import-position
 from intervals_mcp_server.tools import gear as gear_module  # pylint: disable=wrong-import-position
@@ -65,8 +68,7 @@ class FakeIntervals:  # pylint: disable=too-few-public-methods
         return httpx.Response(403, text="forbidden")
 
 
-@pytest.fixture(name="hosted")
-def hosted_fixture(tmp_path, monkeypatch):
+def _build_hosted_server(tmp_path, monkeypatch) -> tuple[HostedFastMCP, FakeIntervals]:
     """Switch the shared config to hosted mode and build a hosted server."""
     config = get_config()
     monkeypatch.setattr(config, "auth_mode", "hosted")
@@ -90,15 +92,20 @@ def hosted_fixture(tmp_path, monkeypatch):
     gear_module._GEAR_RAW_CACHE.clear()  # pylint: disable=protected-access
 
     server = build_hosted_mcp(config)  # also creates the tables and installs the container
-    container = get_container()
     server.add_tool(get_wellness_data)
     server.add_tool(get_gear_list)
+    return server, fake
 
-    with TestClient(server.streamable_http_app()) as http:
-        yield http, fake, container.auth_service
 
-    set_container(None)
-    asyncio.run(container.dispose())
+@pytest.fixture(name="hosted")
+def hosted_fixture(tmp_path, monkeypatch):
+    """Run a hosted server; leaving the TestClient runs the app's shutdown, which disposes the database."""
+    server, fake = _build_hosted_server(tmp_path, monkeypatch)
+    try:
+        with TestClient(server.streamable_http_app()) as http:
+            yield http, fake, server.container.auth_service
+    finally:
+        set_container(None)
 
 
 def _pkce() -> tuple[str, str]:
@@ -410,6 +417,31 @@ def test_store_never_holds_plaintext_secrets(hosted, tmp_path):
     assert API_KEY.encode() not in raw
     assert tokens["access_token"].encode() not in raw
     assert tokens["refresh_token"].encode() not in raw
+
+
+def test_app_lifespan_purges_at_startup(tmp_path, monkeypatch):
+    """Starting the app runs the housekeeping task, which deletes already-expired rows."""
+    server, _fake = _build_hosted_server(tmp_path, monkeypatch)
+    db_path = tmp_path / "auth.sqlite3"
+    with closing(sqlite3.connect(db_path)) as conn:
+        with conn:  # commits the insert
+            conn.execute(
+                "INSERT INTO pending_auth (id, client_id, params, expires_at) VALUES ('old', 'c1', '{}', 1)"
+            )
+
+    def _pending_ids() -> list[tuple[str]]:
+        with closing(sqlite3.connect(db_path)) as conn:
+            return conn.execute("SELECT id FROM pending_auth").fetchall()
+
+    try:
+        with TestClient(server.streamable_http_app()):
+            for _ in range(200):
+                if not _pending_ids():
+                    break
+                time.sleep(0.01)
+            assert not _pending_ids()
+    finally:
+        set_container(None)
 
 
 def test_healthz(hosted):

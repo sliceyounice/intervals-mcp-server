@@ -2,11 +2,13 @@
 Purging of hosted-mode rows that are no longer needed.
 
 ``Housekeeper`` deletes expired pending logins, codes and tokens, grants left without
-codes or tokens, and clients that never completed a login. ``HostedOAuthProvider`` calls
-``maybe_purge()`` when a client registers and when a login starts, which runs the purge
-at most once per ``PURGE_INTERVAL_SECONDS``.
+codes or tokens, and clients that never completed a login. The hosted app's lifespan
+(see ``auth/hosted.py``) runs ``run_forever()`` as a background task, which purges at
+startup and then every ``PURGE_INTERVAL_SECONDS``.
 """
 
+import asyncio
+import logging
 import time
 from collections.abc import Callable
 
@@ -18,6 +20,8 @@ UNUSED_CLIENT_TTL_SECONDS = 24 * 60 * 60
 # Grants are created just before their authorization code; don't purge them in between.
 GRANT_GRACE_SECONDS = 10 * 60
 PURGE_INTERVAL_SECONDS = 5 * 60
+
+logger = logging.getLogger("intervals_icu_mcp_server")
 
 
 class Housekeeper:
@@ -32,8 +36,6 @@ class Housekeeper:
         self._db = db
         self._repos = repositories
         self._clock = clock
-        # 0 makes the first maybe_purge() run, which also cleans up after a restart.
-        self._last_purge = 0.0
 
     async def purge(self) -> None:
         """Delete expired logins, codes, tokens, orphaned grants and unused clients."""
@@ -45,14 +47,16 @@ class Housekeeper:
             await repos.tokens.delete_expired(now)
             await repos.grants.delete_orphaned(created_before=now - GRANT_GRACE_SECONDS)
             await repos.clients.delete_unused(created_before=now - UNUSED_CLIENT_TTL_SECONDS)
-        self._last_purge = now
 
-    async def maybe_purge(self) -> bool:
-        """Purge if the last purge was at least ``PURGE_INTERVAL_SECONDS`` ago.
+    async def run_forever(self, interval: float = PURGE_INTERVAL_SECONDS) -> None:
+        """Purge now and then every ``interval`` seconds until the task is cancelled.
 
-        Returns True if a purge ran.
+        A failed purge is logged and retried on the next round, so one locked or
+        unavailable database doesn't stop housekeeping for the life of the process.
         """
-        if self._clock() - self._last_purge < PURGE_INTERVAL_SECONDS:
-            return False
-        await self.purge()
-        return True
+        while True:
+            try:
+                await self.purge()
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Purging expired hosted-mode data failed")
+            await asyncio.sleep(interval)
