@@ -13,7 +13,7 @@ x-logging: &logging
     max-file: "3"
 
 services:
-  app:
+  intervals-mcp:
     build:
       context: ..
     command: ["python", "-m", "intervals_mcp_server.server"]
@@ -25,12 +25,10 @@ services:
       PUBLIC_BASE_URL: https://${PUBLIC_HOST:?Set PUBLIC_HOST in deploy/.env}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set TOKEN_ENCRYPTION_KEY in deploy/.env}
       DB_PATH: /data/intervals-mcp.sqlite3
-      INTERVALS_OAUTH_CLIENT_ID: ${INTERVALS_OAUTH_CLIENT_ID:?Set INTERVALS_OAUTH_CLIENT_ID in deploy/.env}
-      INTERVALS_OAUTH_CLIENT_SECRET: ${INTERVALS_OAUTH_CLIENT_SECRET:?Set INTERVALS_OAUTH_CLIENT_SECRET in deploy/.env}
-      INTERVALS_OAUTH_SCOPES: ${INTERVALS_OAUTH_SCOPES:-}
       INTERVALS_API_BASE_URL: ${INTERVALS_API_BASE_URL:-https://intervals.icu/api/v1}
     volumes:
-      - app_data:/data
+      - intervals-mcp-data:/data
+    networks: [web]
     restart: unless-stopped
     logging: *logging
     healthcheck:
@@ -39,24 +37,8 @@ services:
       timeout: 10s
       retries: 3
 
-  caddy:
-    image: caddy:2.8
-    depends_on:
-      - app
-    environment:
-      PUBLIC_HOST: ${PUBLIC_HOST}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    restart: unless-stopped
-    logging: *logging
-
 volumes:
-  app_data:
-  caddy_data:
-  caddy_config:
+  intervals-mcp-data:
+networks:
+  web:
+    external: true
