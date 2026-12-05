@@ -31,7 +31,9 @@ services:
       INTERVALS_API_BASE_URL: ${INTERVALS_API_BASE_URL:-https://intervals.icu/api/v1}
     volumes:
       - intervals-mcp-data:/data
-    networks: [web]
+    networks:
+      web:
+        aliases: ["${INSTANCE_ALIAS:-intervals-mcp-prod}"]
     restart: unless-stopped
     logging: *logging
     healthcheck:
