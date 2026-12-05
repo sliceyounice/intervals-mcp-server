@@ -35,14 +35,16 @@ class PendingAuthTable(Base):  # pylint: disable=too-few-public-methods
 
 
 class GrantTable(Base):  # pylint: disable=too-few-public-methods
-    """A completed login linking a client to an athlete and their encrypted API key."""
+    """A completed login linking a client to an athlete and their encrypted credential."""
 
     __tablename__ = "grants"
 
     grant_id: Mapped[str] = mapped_column(Text, primary_key=True)
     client_id: Mapped[str] = mapped_column(Text, nullable=False)
     athlete_id: Mapped[str] = mapped_column(Text, nullable=False)
-    api_key_enc: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    # The encrypted Intervals.icu credential. The column keeps its original name so
+    # existing database files stay compatible.
+    credential_enc: Mapped[bytes] = mapped_column("api_key_enc", LargeBinary, nullable=False)
     created_at: Mapped[float] = mapped_column(REAL, nullable=False)
     last_used_at: Mapped[float] = mapped_column(REAL, nullable=False)
 

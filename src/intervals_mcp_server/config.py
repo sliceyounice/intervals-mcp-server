@@ -25,6 +25,11 @@ AUTH_MODE_API_KEY = "api_key"
 AUTH_MODE_HOSTED = "hosted"
 AUTH_MODES = (AUTH_MODE_API_KEY, AUTH_MODE_HOSTED)
 
+# Intervals.icu OAuth scopes requested in hosted mode. WRITE implies READ.
+DEFAULT_INTERVALS_OAUTH_SCOPES = (
+    "ACTIVITY:WRITE,WELLNESS:WRITE,CALENDAR:WRITE,SETTINGS:WRITE,LIBRARY:WRITE"
+)
+
 
 @dataclass
 class Config:  # pylint: disable=too-many-instance-attributes
@@ -43,6 +48,10 @@ class Config:  # pylint: disable=too-many-instance-attributes
     db_path: str = "/data/intervals-mcp.sqlite3"
     host: str = "127.0.0.1"
     port: int = 8000
+    intervals_oauth_client_id: str = ""
+    intervals_oauth_client_secret: str = ""
+    intervals_oauth_scopes: str = DEFAULT_INTERVALS_OAUTH_SCOPES
+    intervals_oauth_base_url: str = "https://intervals.icu"
 
 
 _config_instance: Config | None = None  # pylint: disable=invalid-name
@@ -92,6 +101,13 @@ def load_config() -> Config:
         db_path=os.getenv("DB_PATH", "/data/intervals-mcp.sqlite3"),
         host=os.getenv("FASTMCP_HOST", "127.0.0.1"),
         port=int(os.getenv("FASTMCP_PORT", "8000")),
+        intervals_oauth_client_id=os.getenv("INTERVALS_OAUTH_CLIENT_ID", "").strip(),
+        intervals_oauth_client_secret=os.getenv("INTERVALS_OAUTH_CLIENT_SECRET", "").strip(),
+        intervals_oauth_scopes=os.getenv("INTERVALS_OAUTH_SCOPES", "").strip()
+        or DEFAULT_INTERVALS_OAUTH_SCOPES,
+        intervals_oauth_base_url=os.getenv("INTERVALS_OAUTH_BASE_URL", "https://intervals.icu")
+        .strip()
+        .rstrip("/"),
     )
 
 
@@ -111,6 +127,9 @@ def validate_hosted_config(config: Config) -> None:
             ("PUBLIC_BASE_URL", config.public_base_url),
             ("TOKEN_ENCRYPTION_KEY", config.token_encryption_key),
             ("DB_PATH", config.db_path),
+            ("INTERVALS_OAUTH_CLIENT_ID", config.intervals_oauth_client_id),
+            ("INTERVALS_OAUTH_CLIENT_SECRET", config.intervals_oauth_client_secret),
+            ("INTERVALS_OAUTH_SCOPES", config.intervals_oauth_scopes),
         )
         if not value
     ]

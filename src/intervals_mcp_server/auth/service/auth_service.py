@@ -5,14 +5,15 @@ codes and tokens.
 The work is split with the repositories like this:
 
 - repositories read and write rows as stored;
-- the service hashes codes and tokens, encrypts API keys, converts JSON to models, reads
-  the clock, applies TTLs and decides which calls share a transaction.
+- the service hashes codes and tokens, encrypts Intervals.icu tokens, converts JSON to
+  models, reads the clock, applies TTLs and decides which calls share a transaction.
 
 Creating the tables happens at startup (``auth/db/schema.py``) and purging old rows in
 ``Housekeeper`` (``auth/service/housekeeping.py``).
 """
 
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import Any
@@ -31,6 +32,33 @@ from intervals_mcp_server.auth.service.records import (
 )
 
 PENDING_TTL_SECONDS = 15 * 60
+
+# Version of the JSON payload encrypted into ``grants.api_key_enc``. Grants from before
+# Intervals.icu OAuth hold a bare API key instead and are treated as signed out.
+CREDENTIAL_VERSION = 2
+
+logger = logging.getLogger("intervals_icu_mcp_server")
+
+
+def encode_credential(intervals_token: str) -> str:
+    """Serialize an Intervals.icu OAuth token for encryption into a grant."""
+    return json.dumps({"v": CREDENTIAL_VERSION, "kind": "oauth", "token": intervals_token})
+
+
+def decode_credential(payload: str) -> str | None:
+    """Return the Intervals.icu OAuth token from a decrypted grant credential.
+
+    Returns None for anything else, such as a legacy API key, so the grant stops working
+    and its MCP client has to sign in again.
+    """
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("v") != CREDENTIAL_VERSION:
+        return None
+    token = data.get("token")
+    return token if data.get("kind") == "oauth" and isinstance(token, str) and token else None
 
 
 class AuthService:
@@ -104,17 +132,24 @@ class AuthService:
         grant_id: str,
         client_id: str,
         athlete_id: str,
-        api_key: str,
+        intervals_token: str,
         code: str,
         code_data: dict[str, Any],
         code_expires_at: float,
     ) -> None:
-        """Create a grant for a successful login together with its authorization code."""
+        """Create a grant for a successful login together with its authorization code.
+
+        The athlete's other grants get the new Intervals.icu token too: a new
+        authorization may invalidate the previous token, and this keeps the athlete's
+        other MCP clients working.
+        """
         now = self._clock()
         repos = self._repos
+        credential_enc = self._cipher.encrypt(encode_credential(intervals_token))
         async with self._db.session():
+            await repos.grants.set_credential_for_athlete(athlete_id, credential_enc)
             await repos.grants.create(
-                grant_id, client_id, athlete_id, self._cipher.encrypt(api_key), created_at=now
+                grant_id, client_id, athlete_id, credential_enc, created_at=now
             )
             await repos.auth_codes.create(
                 hash_secret(code),
@@ -199,8 +234,11 @@ class AuthService:
             if kind == "access":
                 await self._repos.grants.set_last_used(grant_row.grant_id, now)
 
-        api_key = self._cipher.decrypt(grant_row.api_key_enc)
-        if api_key is None:
+        payload = self._cipher.decrypt(grant_row.credential_enc)
+        intervals_token = decode_credential(payload) if payload is not None else None
+        if intervals_token is None:
+            if payload is not None:
+                logger.info("A grant from before Intervals.icu OAuth was used; sign-in required.")
             return None
         return TokenRecord(
             grant_id=token_row.grant_id,
@@ -208,5 +246,5 @@ class AuthService:
             scopes=token_row.scopes.split(),
             expires_at=token_row.expires_at,
             athlete_id=grant_row.athlete_id,
-            api_key=api_key,
+            intervals_token=intervals_token,
         )

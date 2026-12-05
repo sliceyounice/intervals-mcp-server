@@ -113,7 +113,7 @@ def test_grant_create_get_touch_delete():
 
         grant = await grants.get("g1")
         assert grant is not None
-        assert (grant.client_id, grant.athlete_id, grant.api_key_enc) == ("c1", "i42", b"enc")
+        assert (grant.client_id, grant.athlete_id, grant.credential_enc) == ("c1", "i42", b"enc")
         assert grant.last_used_at == 100.0
 
         await grants.set_last_used("g1", 150.0)
@@ -122,6 +122,24 @@ def test_grant_create_get_touch_delete():
 
         assert await grants.delete("g1") is True
         assert await grants.delete("g1") is False
+
+    run_with_db(_test)
+
+
+def test_grant_set_credential_for_athlete_updates_only_that_athlete():
+    """Replacing an athlete's credential touches all of their grants and nobody else's."""
+
+    async def _test(db: Database) -> None:
+        grants = GrantRepository(db)
+        await _add_grant(db, "g1")
+        await _add_grant(db, "g2")
+        await grants.create("g3", "c1", "i7", b"other", 100.0)
+
+        assert await grants.set_credential_for_athlete("i42", b"new") == 2
+
+        for grant_id, expected in (("g1", b"new"), ("g2", b"new"), ("g3", b"other")):
+            grant = await grants.get(grant_id)
+            assert grant is not None and grant.credential_enc == expected
 
     run_with_db(_test)
 

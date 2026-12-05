@@ -23,7 +23,7 @@ logger = logging.getLogger("intervals_icu_mcp_server")
 
 HOSTED_UNAUTHORIZED_MESSAGE = (
     f"{HTTPStatus.UNAUTHORIZED.value} {HTTPStatus.UNAUTHORIZED.phrase}: Intervals.icu rejected the "
-    "stored API key (it may have been regenerated). Reconnect the Intervals.icu connector to sign in again."
+    "stored access (it may have been disconnected or expired). Reconnect the Intervals.icu connector to sign in again."
 )
 
 # Create a single AsyncClient instance for all requests (lazily initialized)
@@ -114,12 +114,13 @@ def _prepare_request_config(
     url: str,
     api_key: str | None,
     method: str,
-) -> tuple[str, httpx.BasicAuth, dict[str, str], str | None]:
+) -> tuple[str, httpx.Auth | None, dict[str, str], str | None]:
     """Prepare request configuration including headers, auth, and URL.
 
     Returns:
         Tuple of (full_url, auth, headers, error_message).
-        error_message is None if configuration is valid.
+        error_message is None if configuration is valid. In hosted mode ``auth`` is None
+        and the user's Intervals.icu OAuth token is sent as a Bearer header instead.
     """
     config = get_config()
     headers = {"User-Agent": config.user_agent, "Accept": "application/json"}
@@ -127,33 +128,33 @@ def _prepare_request_config(
     if method in ["POST", "PUT"]:
         headers["Content-Type"] = "application/json"
 
+    full_url = f"{config.intervals_api_base_url}{url}"
+
     if config.auth_mode == AUTH_MODE_HOSTED:
-        # Each user's own key, never the api_key argument or a server-wide fallback.
+        # Each user's own OAuth token, never the api_key argument or a server-wide key.
         principal = current_principal()
         if principal is None:
             logger.error("No authenticated user for request to: %s", url)
             return (
                 "",
-                httpx.BasicAuth("", ""),
+                None,
                 {},
                 "Not authenticated. Reconnect the Intervals.icu connector to sign in again.",
             )
-        key_to_use = principal.api_key
-    else:
-        # Use provided api_key or fall back to global API_KEY
-        key_to_use = api_key if api_key is not None else config.api_key
+        headers["Authorization"] = f"Bearer {principal.intervals_token}"
+        return full_url, None, headers, None
+
+    # Use provided api_key or fall back to global API_KEY
+    key_to_use = api_key if api_key is not None else config.api_key
     if not key_to_use:
         logger.error("No API key provided for request to: %s", url)
         return (
             "",
-            httpx.BasicAuth("", ""),
+            None,
             {},
             "API key is required. Set API_KEY env var or pass api_key",
         )
-
-    auth = httpx.BasicAuth("API_KEY", key_to_use)
-    full_url = f"{config.intervals_api_base_url}{url}"
-    return full_url, auth, headers, None
+    return full_url, httpx.BasicAuth("API_KEY", key_to_use), headers, None
 
 
 def _parse_response(
@@ -258,7 +259,7 @@ async def make_intervals_request(
 
 
 async def _revoke_current_grant() -> bool:
-    """In hosted mode, revoke the grant whose stored API key was rejected.
+    """In hosted mode, revoke the grant whose Intervals.icu token was rejected.
 
     The client's next request then fails authentication and it signs in again.
 

@@ -1,9 +1,9 @@
 """
-Tests for hosted (multi-user) mode: the SQLite auth store, the login page and the
-full OAuth flow from client registration to an authenticated tool call.
+Tests for hosted (multi-user) mode: the consent page, the Intervals.icu OAuth callback
+and the full OAuth flow from client registration to an authenticated tool call.
 
-The Intervals.icu API is replaced by an httpx MockTransport so the tests can check
-which athlete and API key each request used.
+Intervals.icu (its OAuth endpoints and the API) is replaced by an httpx MockTransport so
+the tests can check which athlete and token each request used.
 """
 
 import asyncio
@@ -42,25 +42,70 @@ from intervals_mcp_server.utils import validation as validation_module  # pylint
 
 BASE_URL = "http://localhost:8000"
 REDIRECT_URI = "http://localhost:9999/callback"
-API_KEY = "user-secret-key"
+INTERVALS_URL = "https://intervals.icu"
+OAUTH_CLIENT_ID = "intervals-app-id"
+OAUTH_CLIENT_SECRET = "intervals-app-secret"
+OAUTH_SCOPES = "ACTIVITY:WRITE,WELLNESS:WRITE"
 
 
-class FakeIntervals:  # pylint: disable=too-few-public-methods
-    """Records requests and answers like the Intervals.icu API."""
+def _challenge(verifier: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+
+
+class FakeIntervals:
+    """Records requests and answers like Intervals.icu's OAuth endpoints and API.
+
+    Like Intervals.icu (as users report it), a new authorization invalidates the
+    athlete's previous access token.
+    """
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
-        self.reject_key = False
+        self.codes: dict[str, str] = {}  # authorization code -> PKCE challenge
+        self.valid_tokens: set[str] = set()
+        self.current_token = ""
+        self.reject_exchange = False
+
+    def authorize(self, query: dict[str, list[str]]) -> str:
+        """Approve an authorize request the way the user would on Intervals.icu."""
+        assert query["client_id"] == [OAUTH_CLIENT_ID]
+        assert query["code_challenge_method"] == ["S256"]
+        code = secrets.token_urlsafe(16)
+        self.codes[code] = query["code_challenge"][0]
+        return code
+
+    def _token(self, request: httpx.Request) -> httpx.Response:
+        form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+        challenge = self.codes.pop(form.get("code", ""), None)
+        if (
+            self.reject_exchange
+            or challenge is None
+            or form.get("client_id") != OAUTH_CLIENT_ID
+            or form.get("client_secret") != OAUTH_CLIENT_SECRET
+            or _challenge(form.get("code_verifier", "")) != challenge
+        ):
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        self.current_token = secrets.token_hex(16)
+        self.valid_tokens = {self.current_token}
+        return httpx.Response(
+            200,
+            json={
+                "token_type": "Bearer",
+                "access_token": self.current_token,
+                "scope": OAUTH_SCOPES,
+                "athlete": {"id": "i42", "name": "Test Athlete"},
+            },
+        )
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         """Answer a request the way Intervals.icu would for athlete i42."""
         self.requests.append(request)
-        expected = "Basic " + base64.b64encode(f"API_KEY:{API_KEY}".encode()).decode()
-        if self.reject_key or request.headers.get("authorization") != expected:
-            return httpx.Response(401, text="unauthorized")
         path = request.url.path
-        if path.endswith("/athlete/i42"):
-            return httpx.Response(200, json={"id": "i42", "name": "Test Athlete"})
+        if path == "/api/oauth/token" and request.method == "POST":
+            return self._token(request)
+        authorization = request.headers.get("authorization", "")
+        if authorization.removeprefix("Bearer ") not in self.valid_tokens:
+            return httpx.Response(401, text="unauthorized")
         if path.endswith("/athlete/i42/wellness"):
             return httpx.Response(200, json=[{"id": "2024-01-01", "ctl": 50, "restingHR": 48}])
         if path.endswith("/athlete/i42/gear"):
@@ -77,6 +122,10 @@ def _build_hosted_server(tmp_path, monkeypatch) -> tuple[HostedFastMCP, FakeInte
     monkeypatch.setattr(config, "public_base_url", BASE_URL)
     monkeypatch.setattr(config, "token_encryption_key", Fernet.generate_key().decode())
     monkeypatch.setattr(config, "db_path", str(tmp_path / "auth.sqlite3"))
+    monkeypatch.setattr(config, "intervals_oauth_client_id", OAUTH_CLIENT_ID)
+    monkeypatch.setattr(config, "intervals_oauth_client_secret", OAUTH_CLIENT_SECRET)
+    monkeypatch.setattr(config, "intervals_oauth_scopes", OAUTH_SCOPES)
+    monkeypatch.setattr(config, "intervals_oauth_base_url", INTERVALS_URL)
 
     fake = FakeIntervals()
     monkeypatch.setattr(
@@ -110,10 +159,7 @@ def hosted_fixture(tmp_path, monkeypatch):
 
 def _pkce() -> tuple[str, str]:
     verifier = secrets.token_urlsafe(48)
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-    )
-    return verifier, challenge
+    return verifier, _challenge(verifier)
 
 
 def _register(http: TestClient) -> str:
@@ -151,17 +197,38 @@ def _start_login(http: TestClient, client_id: str, challenge: str) -> str:
     return parse_qs(location.query)["req"][0]
 
 
-def _submit_login(http: TestClient, req: str, **fields: str) -> httpx.Response:
-    data = {"req": req, "athlete_id": "i42", "api_key": API_KEY, "action": "login", **fields}
-    return http.post("/login", data=data, follow_redirects=False)
+def _submit_consent(http: TestClient, req: str, action: str = "continue") -> httpx.Response:
+    return http.post("/login", data={"req": req, "action": action}, follow_redirects=False)
 
 
-def _login(http: TestClient) -> dict[str, Any]:
+def _intervals_authorize_query(http: TestClient, req: str) -> dict[str, list[str]]:
+    """Continue on the consent page and return the Intervals.icu authorize query."""
+    response = _submit_consent(http, req)
+    assert response.status_code == 302, response.text
+    location = urlparse(response.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == (
+        f"{INTERVALS_URL}/oauth/authorize"
+    )
+    return parse_qs(location.query)
+
+
+def _callback(http: TestClient, **params: str) -> httpx.Response:
+    return http.get("/oauth/callback", params=params, follow_redirects=False)
+
+
+def _approve_on_intervals(http: TestClient, fake: FakeIntervals, req: str) -> httpx.Response:
+    """Continue, approve on (fake) Intervals.icu and return the callback response."""
+    query = _intervals_authorize_query(http, req)
+    code = fake.authorize(query)
+    return _callback(http, code=code, state=query["state"][0])
+
+
+def _login(http: TestClient, fake: FakeIntervals) -> dict[str, Any]:
     """Run the whole flow and return the token response plus the client id."""
     client_id = _register(http)
     verifier, challenge = _pkce()
     req = _start_login(http, client_id, challenge)
-    response = _submit_login(http, req)
+    response = _approve_on_intervals(http, fake, req)
     assert response.status_code == 302, response.text
     query = parse_qs(urlparse(response.headers["location"]).query)
     assert query["state"] == ["client-state"]
@@ -212,23 +279,26 @@ def _tool_text(response: httpx.Response) -> str:
     raise AssertionError(f"No tool result in response: {response.text}")
 
 
-def test_full_flow_uses_signed_in_users_credentials(hosted):
-    """A tool call made with the issued token uses that user's key and athlete."""
+def _grant_count(tmp_path) -> int:
+    with closing(sqlite3.connect(tmp_path / "auth.sqlite3")) as conn:
+        return conn.execute("SELECT COUNT(*) FROM grants").fetchone()[0]
+
+
+def test_full_flow_uses_signed_in_users_token(hosted):
+    """A tool call made with the issued token uses that user's Intervals.icu token and athlete."""
     http, fake, _store = hosted
-    tokens = _login(http)
+    tokens = _login(http, fake)
 
     text = _tool_text(_call_tool(http, tokens["access_token"], "get_wellness_data"))
 
     assert "Wellness Data" in text
     wellness_request = fake.requests[-1]
     assert wellness_request.url.path == "/api/v1/athlete/i42/wellness"
-    assert wellness_request.headers["authorization"] == (
-        "Basic " + base64.b64encode(f"API_KEY:{API_KEY}".encode()).decode()
-    )
+    assert wellness_request.headers["authorization"] == f"Bearer {fake.current_token}"
 
 
-def test_login_page_shows_client_and_security_headers(hosted):
-    """The login page names the requesting client and can't be framed."""
+def test_consent_page_shows_client_and_security_headers(hosted):
+    """The consent page names the requesting client and can't be framed."""
     http, _fake, _store = hosted
     req = _start_login(http, _register(http), _pkce()[1])
 
@@ -237,15 +307,34 @@ def test_login_page_shows_client_and_security_headers(hosted):
     assert response.status_code == 200
     assert "Test Client" in response.text
     assert "localhost:9999" in response.text
+    assert "api_key" not in response.text
     assert response.headers["x-frame-options"] == "DENY"
     assert response.headers["cache-control"] == "no-store"
-    assert "form-action 'self' http://localhost:9999" in response.headers["content-security-policy"]
+    assert (
+        f"form-action 'self' {INTERVALS_URL} http://localhost:9999"
+        in response.headers["content-security-policy"]
+    )
+
+
+def test_continue_redirects_to_intervals_authorize(hosted):
+    """Continuing sends the user to Intervals.icu with the app, scopes, state and PKCE."""
+    http, _fake, _store = hosted
+    req = _start_login(http, _register(http), _pkce()[1])
+
+    query = _intervals_authorize_query(http, req)
+
+    assert query["client_id"] == [OAUTH_CLIENT_ID]
+    assert query["redirect_uri"] == [f"{BASE_URL}/oauth/callback"]
+    assert query["scope"] == [OAUTH_SCOPES]
+    assert query["state"] == [req]
+    assert query["code_challenge_method"] == ["S256"]
+    assert len(query["code_challenge"][0]) == 43
 
 
 def test_foreign_athlete_is_rejected(hosted):
     """A signed-in user can't read another athlete's data."""
     http, fake, _store = hosted
-    tokens = _login(http)
+    tokens = _login(http, fake)
     requests_before = len(fake.requests)
 
     text = _tool_text(
@@ -270,8 +359,8 @@ def test_mcp_requires_token(hosted):
 
 def test_refresh_rotates_tokens(hosted):
     """Refreshing issues new tokens and invalidates the old ones."""
-    http, _fake, _store = hosted
-    tokens = _login(http)
+    http, fake, _store = hosted
+    tokens = _login(http, fake)
 
     refreshed = http.post(
         "/token",
@@ -301,8 +390,8 @@ def test_refresh_rotates_tokens(hosted):
 
 def test_authorization_code_is_single_use(hosted):
     """Exchanging the same code twice fails."""
-    http, _fake, _store = hosted
-    tokens = _login(http)
+    http, fake, _store = hosted
+    tokens = _login(http, fake)
 
     second = http.post(
         "/token",
@@ -319,11 +408,11 @@ def test_authorization_code_is_single_use(hosted):
     assert second.json()["error"] == "invalid_grant"
 
 
-def test_rejected_key_revokes_grant(hosted):
-    """When Intervals.icu rejects the stored key, the user is told to reconnect and the token stops working."""
+def test_rejected_intervals_token_revokes_grant(hosted):
+    """When Intervals.icu rejects the stored token, the user is told to reconnect and the token stops working."""
     http, fake, _store = hosted
-    tokens = _login(http)
-    fake.reject_key = True
+    tokens = _login(http, fake)
+    fake.valid_tokens.clear()  # e.g. the user disconnected the app on Intervals.icu
 
     text = _tool_text(_call_tool(http, tokens["access_token"], "get_wellness_data"))
 
@@ -331,38 +420,38 @@ def test_rejected_key_revokes_grant(hosted):
     assert _call_tool(http, tokens["access_token"], "get_wellness_data").status_code == 401
 
 
-def test_bad_credentials_rerender_form(hosted):
-    """Wrong credentials show an error on the form instead of redirecting."""
-    http, _fake, _store = hosted
-    req = _start_login(http, _register(http), _pkce()[1])
-
-    response = _submit_login(http, req, api_key="wrong-key")
-
-    assert response.status_code == 400
-    assert "rejected this API key" in response.text
-    assert "wrong-key" not in response.text
-    assert 'value="i42"' in response.text
-
-
-def test_invalid_athlete_id_rerenders_form(hosted):
-    """Malformed athlete IDs are rejected before calling Intervals.icu."""
+def test_second_client_keeps_first_client_working(hosted):
+    """Signing in again for the same athlete moves the new Intervals.icu token to older grants."""
     http, fake, _store = hosted
-    req = _start_login(http, _register(http), _pkce()[1])
-    requests_before = len(fake.requests)
+    first = _login(http, fake)
+    first_intervals_token = fake.current_token
+    _login(http, fake)
+    assert fake.current_token != first_intervals_token
 
-    response = _submit_login(http, req, athlete_id="not-an-id")
+    text = _tool_text(_call_tool(http, first["access_token"], "get_wellness_data"))
 
-    assert response.status_code == 400
-    assert "ATHLETE_ID must be all digits" in response.text
-    assert len(fake.requests) == requests_before
+    assert "Wellness Data" in text
+    assert fake.requests[-1].headers["authorization"] == f"Bearer {fake.current_token}"
 
 
-def test_cancel_redirects_with_access_denied(hosted):
-    """Cancelling sends the user back to the client with access_denied."""
+def test_legacy_api_key_grant_must_sign_in_again(hosted, tmp_path):
+    """Grants created before Intervals.icu OAuth (holding a bare API key) are no longer accepted."""
+    http, fake, _store = hosted
+    tokens = _login(http, fake)
+    cipher = Fernet(get_config().token_encryption_key.encode())
+    with closing(sqlite3.connect(tmp_path / "auth.sqlite3")) as conn:
+        with conn:
+            conn.execute("UPDATE grants SET api_key_enc = ?", (cipher.encrypt(b"old-api-key"),))
+
+    assert _call_tool(http, tokens["access_token"], "get_wellness_data").status_code == 401
+
+
+def test_declined_on_intervals_redirects_with_access_denied(hosted):
+    """Declining on Intervals.icu sends the user back to the client with access_denied."""
     http, _fake, _store = hosted
     req = _start_login(http, _register(http), _pkce()[1])
 
-    response = _submit_login(http, req, action="cancel")
+    response = _callback(http, error="access_denied", state=req)
 
     assert response.status_code == 302
     query = parse_qs(urlparse(response.headers["location"]).query)
@@ -371,17 +460,54 @@ def test_cancel_redirects_with_access_denied(hosted):
     assert http.get("/login", params={"req": req}).status_code == 400
 
 
-def test_too_many_attempts_invalidate_login(hosted):
-    """After five failed attempts the sign-in link stops working."""
+def test_failed_token_exchange_creates_no_grant(hosted, tmp_path):
+    """If Intervals.icu rejects the code, the user sees an error page and nothing is stored."""
+    http, fake, _store = hosted
+    req = _start_login(http, _register(http), _pkce()[1])
+    fake.reject_exchange = True
+
+    response = _approve_on_intervals(http, fake, req)
+
+    assert response.status_code == 502
+    assert "did not accept the sign-in" in response.text
+    assert _grant_count(tmp_path) == 0
+
+
+def test_callback_without_code_or_with_unknown_state(hosted):
+    """A callback must carry a code and the state of a live pending login."""
     http, _fake, _store = hosted
     req = _start_login(http, _register(http), _pkce()[1])
 
-    for _ in range(login_module.MAX_ATTEMPTS_PER_LOGIN):
-        assert _submit_login(http, req, api_key="wrong-key").status_code == 400
-    response = _submit_login(http, req)
+    assert _callback(http, state=req).status_code == 400
+    assert _callback(http, code="c", state="missing").status_code == 400
+    assert _callback(http, code="c").status_code == 400
 
-    assert response.status_code == 400
-    assert "Too many failed sign-in attempts" in response.text
+
+def test_callback_cannot_be_replayed(hosted, tmp_path):
+    """A pending login completes once; replaying the callback doesn't create another grant."""
+    http, fake, _store = hosted
+    req = _start_login(http, _register(http), _pkce()[1])
+    query = _intervals_authorize_query(http, req)
+    code = fake.authorize(query)
+    assert _callback(http, code=code, state=req).status_code == 302
+
+    replay = _callback(http, code=fake.authorize(query), state=req)
+
+    assert replay.status_code == 400
+    assert _grant_count(tmp_path) == 1
+
+
+def test_cancel_redirects_with_access_denied(hosted):
+    """Cancelling on the consent page sends the user back to the client with access_denied."""
+    http, _fake, _store = hosted
+    req = _start_login(http, _register(http), _pkce()[1])
+
+    response = _submit_consent(http, req, action="cancel")
+
+    assert response.status_code == 302
+    query = parse_qs(urlparse(response.headers["location"]).query)
+    assert query["error"] == ["access_denied"]
+    assert query["state"] == ["client-state"]
     assert http.get("/login", params={"req": req}).status_code == 400
 
 
@@ -390,11 +516,11 @@ def test_unknown_login_request(hosted):
     http, _fake, _store = hosted
 
     assert http.get("/login", params={"req": "missing"}).status_code == 400
-    assert _submit_login(http, "missing").status_code == 400
+    assert _submit_consent(http, "missing").status_code == 400
 
 
 def test_ip_rate_limit(hosted, monkeypatch):
-    """Too many login posts from one IP are throttled."""
+    """Too many consent posts and callbacks from one IP are throttled."""
     http, _fake, _store = hosted
     monkeypatch.setattr(
         login_module,
@@ -402,19 +528,20 @@ def test_ip_rate_limit(hosted, monkeypatch):
         login_module._RateLimiter(2, 60.0),  # pylint: disable=protected-access
     )
 
-    assert _submit_login(http, "missing").status_code == 400
-    assert _submit_login(http, "missing").status_code == 400
-    assert _submit_login(http, "missing").status_code == 429
+    assert _submit_consent(http, "missing").status_code == 400
+    assert _callback(http, code="c", state="missing").status_code == 400
+    assert _submit_consent(http, "missing").status_code == 429
+    assert _callback(http, code="c", state="missing").status_code == 429
 
 
 def test_store_never_holds_plaintext_secrets(hosted, tmp_path):
-    """API keys are encrypted and tokens are only stored as hashes."""
-    http, _fake, _store = hosted
-    tokens = _login(http)
+    """Intervals.icu tokens are encrypted and MCP tokens are only stored as hashes."""
+    http, fake, _store = hosted
+    tokens = _login(http, fake)
 
     raw = b"".join(path.read_bytes() for path in tmp_path.glob("auth.sqlite3*"))
 
-    assert API_KEY.encode() not in raw
+    assert fake.current_token.encode() not in raw
     assert tokens["access_token"].encode() not in raw
     assert tokens["refresh_token"].encode() not in raw
 
@@ -458,7 +585,7 @@ def _principal(grant_id: str, athlete_id: str = "i42") -> GrantAccessToken:
         scopes=["intervals"],
         grant_id=grant_id,
         athlete_id=athlete_id,
-        api_key=API_KEY,
+        intervals_token="user-oauth-token",
     )
 
 
@@ -475,21 +602,19 @@ def test_hosted_request_without_principal_never_uses_server_key(monkeypatch):
     assert error is not None and "Not authenticated" in error
 
 
-def test_hosted_request_uses_principal_key(monkeypatch):
-    """Hosted mode authenticates with the signed-in user's key, ignoring the api_key argument."""
+def test_hosted_request_uses_principal_token(monkeypatch):
+    """Hosted mode sends the signed-in user's OAuth token, ignoring the api_key argument."""
     config = get_config()
     monkeypatch.setattr(config, "auth_mode", "hosted")
     monkeypatch.setattr(client_module, "current_principal", lambda: _principal("g1"))
 
-    _url, auth, _headers, error = client_module._prepare_request_config(  # pylint: disable=protected-access
+    _url, auth, headers, error = client_module._prepare_request_config(  # pylint: disable=protected-access
         "/athlete/i42/wellness", "explicit-key", "GET"
     )
 
     assert error is None
-    request = next(auth.auth_flow(httpx.Request("GET", "https://intervals.icu")))
-    assert request.headers["authorization"] == (
-        "Basic " + base64.b64encode(f"API_KEY:{API_KEY}".encode()).decode()
-    )
+    assert auth is None
+    assert headers["Authorization"] == "Bearer user-oauth-token"
 
 
 def test_resolve_athlete_id_with_principal(monkeypatch):

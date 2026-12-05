@@ -119,7 +119,7 @@ class GrantRepository(BaseRepository):
         grant_id: str,
         client_id: str,
         athlete_id: str,
-        api_key_enc: bytes,
+        credential_enc: bytes,
         created_at: float,
     ) -> None:
         """Store a new grant. ``last_used_at`` starts at ``created_at``."""
@@ -129,7 +129,7 @@ class GrantRepository(BaseRepository):
                     grant_id=grant_id,
                     client_id=client_id,
                     athlete_id=athlete_id,
-                    api_key_enc=api_key_enc,
+                    credential_enc=credential_enc,
                     created_at=created_at,
                     last_used_at=created_at,
                 )
@@ -146,6 +146,19 @@ class GrantRepository(BaseRepository):
             await session.execute(
                 update(GrantTable).where(GrantTable.grant_id == grant_id).values(last_used_at=at)
             )
+
+    async def set_credential_for_athlete(self, athlete_id: str, credential_enc: bytes) -> int:
+        """Replace the stored credential on every grant of an athlete."""
+        async with self._db.session() as session:
+            result = cast(
+                CursorResult,
+                await session.execute(
+                    update(GrantTable)
+                    .where(GrantTable.athlete_id == athlete_id)
+                    .values(credential_enc=credential_enc)
+                ),
+            )
+            return result.rowcount
 
     async def delete(self, grant_id: str) -> bool:
         """Delete a grant row only. Its codes and tokens are left to their repositories."""

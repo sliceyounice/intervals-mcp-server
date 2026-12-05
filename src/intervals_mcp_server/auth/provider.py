@@ -1,10 +1,10 @@
 """
 OAuth authorization server provider for hosted mode.
 
-Implements the MCP SDK's ``OAuthAuthorizationServerProvider``. Instead of redirecting
-to a third-party OAuth server, ``authorize()`` sends the user to this server's own
-login page (see ``auth/login.py``), which calls ``complete_login()`` once the user's
-Intervals.icu credentials have been verified.
+Implements the MCP SDK's ``OAuthAuthorizationServerProvider``. ``authorize()`` sends the
+user to this server's own consent page (see ``auth/login.py``), which continues to
+Intervals.icu OAuth. The OAuth callback calls ``complete_login()`` with the Intervals.icu
+token it received.
 """
 
 import secrets
@@ -40,7 +40,7 @@ def _new_secret() -> str:
 
 
 class HostedOAuthProvider:
-    """Authorization server that authenticates users with their Intervals.icu API key."""
+    """Authorization server that authenticates users through Intervals.icu OAuth."""
 
     def __init__(self, store: AuthService, public_base_url: str) -> None:
         self.store = store
@@ -61,7 +61,7 @@ class HostedOAuthProvider:
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
-        """Remember the authorization request and send the user to the login page."""
+        """Remember the authorization request and send the user to the consent page."""
         if client.client_id is None:
             raise AuthorizeError(error="unauthorized_client", error_description="Unknown client")
         pending_id = _new_secret()
@@ -73,11 +73,11 @@ class HostedOAuthProvider:
         return await self.store.get_pending(pending_id)
 
     async def complete_login(
-        self, pending: PendingAuthorization, athlete_id: str, api_key: str
+        self, pending: PendingAuthorization, athlete_id: str, intervals_token: str
     ) -> str | None:
-        """Create a grant for verified credentials and return the client redirect URL.
+        """Create a grant for an Intervals.icu token and return the client redirect URL.
 
-        Returns None if the pending login was already used (e.g. a double submit).
+        Returns None if the pending login was already used (e.g. a replayed callback).
         """
         if not await self.store.delete_pending(pending.id):
             return None
@@ -96,7 +96,7 @@ class HostedOAuthProvider:
             grant_id=grant_id,
             client_id=pending.client_id,
             athlete_id=athlete_id,
-            api_key=api_key,
+            intervals_token=intervals_token,
             code=code,
             code_data=code_data,
             code_expires_at=time.time() + AUTH_CODE_TTL_SECONDS,
@@ -177,7 +177,7 @@ class HostedOAuthProvider:
     # Access tokens -----------------------------------------------------------------
 
     async def load_access_token(self, token: str) -> GrantAccessToken | None:
-        """Resolve a bearer token to its grant and decrypted Intervals.icu credentials."""
+        """Resolve a bearer token to its grant and decrypted Intervals.icu token."""
         record = await self.store.get_token(token, "access")
         if record is None:
             return None
@@ -188,7 +188,7 @@ class HostedOAuthProvider:
             expires_at=record.expires_at,
             grant_id=record.grant_id,
             athlete_id=record.athlete_id,
-            api_key=record.api_key,
+            intervals_token=record.intervals_token,
         )
 
     async def revoke_token(self, token: GrantAccessToken | GrantRefreshToken) -> None:

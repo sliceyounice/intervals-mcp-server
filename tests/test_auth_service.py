@@ -23,6 +23,8 @@ from intervals_mcp_server.auth.db.repository import Repositories  # pylint: disa
 from intervals_mcp_server.auth.service.auth_service import (  # pylint: disable=wrong-import-position  # noqa: E402
     PENDING_TTL_SECONDS,
     AuthService,
+    decode_credential,
+    encode_credential,
 )
 from intervals_mcp_server.auth.service.crypto import SecretCipher  # pylint: disable=wrong-import-position  # noqa: E402
 from intervals_mcp_server.auth.service.records import hash_secret  # pylint: disable=wrong-import-position  # noqa: E402
@@ -65,12 +67,17 @@ def _params() -> AuthorizationParams:
     )
 
 
-async def _grant(env: Env, grant_id: str = "g1", code: str = "code") -> None:
+async def _grant(
+    env: Env,
+    grant_id: str = "g1",
+    code: str = "code",
+    intervals_token: str = "secret-token",
+) -> None:
     await env.service.create_grant_with_code(
         grant_id=grant_id,
         client_id="c1",
         athlete_id="i42",
-        api_key="secret-key",
+        intervals_token=intervals_token,
         code=code,
         code_data={"scopes": ["intervals"]},
         code_expires_at=env.clock.now + 300,
@@ -125,8 +132,8 @@ def test_pending_login_round_trip_and_expiry():
     run_with_env(_test)
 
 
-def test_grant_with_code_stores_hash_and_encrypted_key():
-    """The code is stored only as a hash, the API key encrypted, and the client marked as used."""
+def test_grant_with_code_stores_hash_and_encrypted_token():
+    """The code is stored only as a hash, the Intervals.icu token encrypted, and the client marked as used."""
 
     async def _test(env: Env) -> None:
         await env.service.save_client(_client())
@@ -135,7 +142,7 @@ def test_grant_with_code_stores_hash_and_encrypted_key():
 
         grant = await env.repos.grants.get("g1")
         assert grant is not None
-        assert b"secret-key" not in grant.api_key_enc
+        assert b"secret-token" not in grant.credential_enc
         assert await env.repos.auth_codes.get("code") is None
         assert await env.repos.auth_codes.get(hash_secret("code")) is not None
         client = await env.repos.clients.get("c1")
@@ -176,11 +183,11 @@ def test_tokens_issue_get_and_replace():
 
         record = await env.service.get_token("access", "access")
         assert record is not None
-        assert (record.grant_id, record.client_id, record.athlete_id, record.api_key) == (
+        assert (record.grant_id, record.client_id, record.athlete_id, record.intervals_token) == (
             "g1",
             "c1",
             "i42",
-            "secret-key",
+            "secret-token",
         )
         assert record.scopes == ["intervals", "extra"]
         assert record.expires_at == int(START) + 3600
@@ -251,3 +258,52 @@ def test_revoke_grant_removes_codes_and_tokens():
         assert await env.service.get_token("refresh", "refresh") is None
 
     run_with_env(_test)
+
+
+def test_new_grant_shares_its_token_with_the_athletes_other_grants():
+    """A new sign-in for an athlete moves the new Intervals.icu token to their older grants."""
+
+    async def _test(env: Env) -> None:
+        await _grant(env, "g1", code="code1", intervals_token="old")
+        await _issue(env, "g1")
+        await _grant(env, "g2", code="code2", intervals_token="new")
+
+        record = await env.service.get_token("access", "access")
+        assert record is not None and record.intervals_token == "new"
+
+    run_with_env(_test)
+
+
+def test_legacy_api_key_grant_is_not_accepted():
+    """A grant holding a bare (pre-OAuth) API key resolves to no token."""
+
+    async def _test(env: Env) -> None:
+        await _grant(env)
+        await _issue(env)
+        await env.repos.grants.set_credential_for_athlete(
+            "i42", SecretCipher(KEY).encrypt("legacy-api-key")
+        )
+
+        assert await env.service.get_token("access", "access") is None
+
+    run_with_env(_test)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "legacy-api-key",
+        "[]",
+        '{"v": 1, "kind": "oauth", "token": "t"}',
+        '{"v": 2, "kind": "api_key", "token": "t"}',
+        '{"v": 2, "kind": "oauth", "token": ""}',
+    ],
+)
+def test_decode_credential_rejects_other_payloads(payload):
+    """Only a v2 OAuth payload with a token decodes."""
+    assert decode_credential(payload) is None
+
+
+def test_credential_round_trip():
+    """An encoded token decodes back to itself."""
+    assert decode_credential(encode_credential("tok")) == "tok"

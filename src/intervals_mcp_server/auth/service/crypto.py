@@ -1,5 +1,5 @@
 """
-Encryption of the Intervals.icu API keys stored in grants.
+Encryption of the Intervals.icu credentials stored in grants.
 """
 
 import logging
@@ -24,5 +24,7 @@ class SecretCipher:
         try:
             return self._fernet.decrypt(value).decode()
         except InvalidToken:
-            logger.error("Could not decrypt a stored API key (was TOKEN_ENCRYPTION_KEY changed?).")
+            logger.error(
+                "Could not decrypt a stored credential (was TOKEN_ENCRYPTION_KEY changed?)."
+            )
             return None

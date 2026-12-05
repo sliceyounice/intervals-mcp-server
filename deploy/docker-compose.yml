@@ -25,6 +25,9 @@ services:
       PUBLIC_BASE_URL: https://${PUBLIC_HOST:?Set PUBLIC_HOST in deploy/.env}
       TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set TOKEN_ENCRYPTION_KEY in deploy/.env}
       DB_PATH: /data/intervals-mcp.sqlite3
+      INTERVALS_OAUTH_CLIENT_ID: ${INTERVALS_OAUTH_CLIENT_ID:?Set INTERVALS_OAUTH_CLIENT_ID in deploy/.env}
+      INTERVALS_OAUTH_CLIENT_SECRET: ${INTERVALS_OAUTH_CLIENT_SECRET:?Set INTERVALS_OAUTH_CLIENT_SECRET in deploy/.env}
+      INTERVALS_OAUTH_SCOPES: ${INTERVALS_OAUTH_SCOPES:-}
       INTERVALS_API_BASE_URL: ${INTERVALS_API_BASE_URL:-https://intervals.icu/api/v1}
     volumes:
       - app_data:/data

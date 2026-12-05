@@ -44,4 +44,4 @@ class TokenRecord:
     scopes: list[str]
     expires_at: int
     athlete_id: str
-    api_key: str
+    intervals_token: str

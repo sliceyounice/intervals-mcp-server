@@ -2,8 +2,8 @@
 Token and grant models for hosted mode.
 
 These extend the MCP SDK's OAuth models with the grant they belong to. The SDK never
-serializes these objects back to clients, so carrying the decrypted API key on the
-access token (in memory only) is safe.
+serializes these objects back to clients, so carrying the decrypted Intervals.icu
+token on the access token (in memory only) is safe.
 """
 
 # pylint: disable=too-few-public-methods  # pydantic data models
@@ -27,8 +27,8 @@ class GrantRefreshToken(RefreshToken):
 
 
 class GrantAccessToken(AccessToken):
-    """Access token bound to a grant, carrying the user's Intervals.icu credentials."""
+    """Access token bound to a grant, carrying the user's Intervals.icu OAuth token."""
 
     grant_id: str
     athlete_id: str
-    api_key: str
+    intervals_token: str

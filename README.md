@@ -291,15 +291,17 @@ ChatGPT’s beta MCP connectors can also talk to this server over the SSE transp
 
 ## Hosting for multiple users
 
-By default the server runs locally for one person, using the `API_KEY` and `ATHLETE_ID` from `.env`. In **hosted mode** (`AUTH_MODE=hosted`) one deployment serves many people over HTTPS. Each user signs in once with their own Intervals.icu API key and athlete ID, and their tool calls only ever use their own credentials.
+By default the server runs locally for one person, using the `API_KEY` and `ATHLETE_ID` from `.env`. In **hosted mode** (`AUTH_MODE=hosted`) one deployment serves many people over HTTPS. Each user signs in once with their Intervals.icu account through Intervals.icu OAuth, and their tool calls only ever use their own access.
 
 How it works:
 
 - The server is an OAuth 2.1 authorization server for MCP clients. Claude.ai, Claude Desktop, ChatGPT and Claude Code discover it automatically from the MCP URL.
-- When a client connects, the user is sent to the server's login page. They enter their athlete ID and API key there, and the server checks them against the Intervals.icu API.
-- API keys are stored encrypted (Fernet) in a SQLite database. Clients only ever receive short-lived access tokens, which refresh automatically.
+- When a client connects, the user sees a consent page naming the client, then signs in and approves access on Intervals.icu. Nobody has to copy an API key.
+- The Intervals.icu tokens are stored encrypted (Fernet) in a SQLite database. Clients only ever receive this server's short-lived access tokens, which refresh automatically.
 - Tools are scoped to the signed-in athlete. Asking for another athlete's data returns an error.
-- If a user regenerates their API key in Intervals.icu, their stored key stops working. The server then asks them to reconnect.
+- If a user disconnects the app in Intervals.icu, their stored token stops working. The server then asks them to reconnect.
+
+You need an Intervals.icu OAuth app first. Apply at <https://intervals.icu/oauth/apply> while signed in to Intervals.icu; approval is manual. Once it is approved, open the app's **Manage** page (under Settings → Apps), add the redirect URI `https://<your host>/oauth/callback`, and note the client ID and secret. By default the server requests `ACTIVITY:WRITE,WELLNESS:WRITE,CALENDAR:WRITE,SETTINGS:WRITE,LIBRARY:WRITE`; set `INTERVALS_OAUTH_SCOPES` to change that. OAuth apps have per-user daily rate limits on Intervals.icu, so ask Intervals.icu for a higher limit if your users hit them.
 
 ### Deploy with Docker Compose and Caddy
 
@@ -309,7 +311,8 @@ You need a server with Docker and a DNS record (for example `mcp.example.com`) p
 git clone https://github.com/mvilanova/intervals-mcp-server.git
 cd intervals-mcp-server/deploy
 cp .env.example .env
-# Edit .env: set PUBLIC_HOST and a TOKEN_ENCRYPTION_KEY generated with
+# Edit .env: set PUBLIC_HOST, INTERVALS_OAUTH_CLIENT_ID, INTERVALS_OAUTH_CLIENT_SECRET
+# and a TOKEN_ENCRYPTION_KEY generated with
 #   openssl rand -base64 32 | tr '+/' '-_'
 docker compose up -d --build
 ```
@@ -324,17 +327,20 @@ Use `https://mcp.example.com/mcp` as the server URL:
 - **ChatGPT:** add a custom connector as described in [Usage with ChatGPT](#usage-with-chatgpt), with authentication set to OAuth.
 - **Claude Code:** `claude mcp add --transport http intervals https://mcp.example.com/mcp`
 
-The client opens the login page in your browser. Sign in with your athlete ID and API key, and the client is connected.
+The client opens the consent page in your browser. Continue, sign in to Intervals.icu and approve access, and the client is connected.
+
+Upgrading from a version that asked for an API key: existing connections stop working and every user is asked to sign in again once.
 
 ### Running hosted mode without Docker
 
 ```bash
 AUTH_MODE=hosted MCP_TRANSPORT=http PUBLIC_BASE_URL=https://mcp.example.com \
 TOKEN_ENCRYPTION_KEY=<key> DB_PATH=./intervals-mcp.sqlite3 \
+INTERVALS_OAUTH_CLIENT_ID=<id> INTERVALS_OAUTH_CLIENT_SECRET=<secret> \
 FASTMCP_HOST=127.0.0.1 FASTMCP_PORT=8000 python -m intervals_mcp_server.server
 ```
 
-Put a TLS-terminating reverse proxy in front of it. For local testing, `PUBLIC_BASE_URL=http://localhost:8000` is allowed, and you can connect with the [MCP Inspector](https://github.com/modelcontextprotocol/inspector) (`npx @modelcontextprotocol/inspector`).
+Put a TLS-terminating reverse proxy in front of it. For local testing, `PUBLIC_BASE_URL=http://localhost:8000` is allowed (register `http://localhost:8000/oauth/callback` as a redirect URI), and you can connect with the [MCP Inspector](https://github.com/modelcontextprotocol/inspector) (`npx @modelcontextprotocol/inspector`).
 
 ## Development and testing
 
